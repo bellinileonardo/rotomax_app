@@ -29,6 +29,7 @@ from folium.plugins import Draw, Fullscreen, LocateControl
 from streamlit_js_eval import get_geolocation
 import sqlite3
 from datetime import datetime
+import html
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -216,8 +217,10 @@ for key, default in {
     "origin_label": "",
     "geocoded_points": [],
     "route_ready": False,
-    "average_urban_speed_kmh": 25, # Nova entrada para velocidade média urbana
-    "_osrm_distance_cache": {}, # Cache em memória para distâncias OSRM
+    "use_tsp": True,
+    "round_trip": False,
+    "average_urban_speed_kmh": 25,
+    "_osrm_distance_cache": {},
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -228,47 +231,59 @@ for key, default in {
 DB_FILE = "rotas.db"
 
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS routes
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  name TEXT,
-                  timestamp TEXT,
-                  data TEXT)''')
-    conn.commit()
-    conn.close()
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            c = conn.cursor()
+            c.execute('''CREATE TABLE IF NOT EXISTS routes
+                         (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          name TEXT,
+                          timestamp TEXT,
+                          data TEXT)''')
+            conn.commit()
+    except Exception as e:
+        print(f"Erro ao inicializar banco de dados: {e}")
 
 def save_route_db(name: str, state_data: dict):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute("INSERT INTO routes (name, timestamp, data) VALUES (?, ?, ?)",
-              (name, ts, json.dumps(state_data)))
-    conn.commit()
-    conn.close()
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        serialized_data = json.dumps(state_data, ensure_ascii=False, default=str)
+        with sqlite3.connect(DB_FILE) as conn:
+            c = conn.cursor()
+            c.execute("INSERT INTO routes (name, timestamp, data) VALUES (?, ?, ?)",
+                      (name, ts, serialized_data))
+            conn.commit()
+    except Exception as e:
+        print(f"Erro ao salvar rota: {e}")
 
 def get_saved_routes():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT id, name, timestamp FROM routes ORDER BY id DESC")
-    rows = c.fetchall()
-    conn.close()
-    return rows
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            c = conn.cursor()
+            c.execute("SELECT id, name, timestamp FROM routes ORDER BY id DESC")
+            return c.fetchall()
+    except Exception as e:
+        print(f"Erro ao consultar rotas: {e}")
+        return []
 
 def delete_route_db(route_id: int):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("DELETE FROM routes WHERE id=?", (route_id,))
-    conn.commit()
-    conn.close()
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            c = conn.cursor()
+            c.execute("DELETE FROM routes WHERE id=?", (route_id,))
+            conn.commit()
+    except Exception as e:
+        print(f"Erro ao deletar rota: {e}")
 
 def load_route_db(route_id: int) -> Optional[dict]:
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT data FROM routes WHERE id=?", (route_id,))
-    row = c.fetchone()
-    conn.close()
-    return json.loads(row[0]) if row else None
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            c = conn.cursor()
+            c.execute("SELECT data FROM routes WHERE id=?", (route_id,))
+            row = c.fetchone()
+            return json.loads(row[0]) if row else None
+    except Exception as e:
+        print(f"Erro ao carregar rota: {e}")
+        return None
 
 # ─────────────────────────────────────────────────────────────────────────────
 # OSRM DISTANCE CACHE
@@ -329,8 +344,8 @@ def test_ai_connection(provider, key, model, host=""):
             return (True, "OK") if r.status_code == 200 else (False, f"Erro {r.status_code}")
         elif provider == "Gemini":
             if not key: return False, "Chave vazia"
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
-                headers={"Content-Type": "application/json"},
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 json={"contents": [{"parts": [{"text": "Hi"}]}]}, timeout=8)
             return (True, "OK") if r.status_code == 200 else (False, f"Erro {r.status_code}")
         elif provider == "Ollama":
@@ -346,7 +361,7 @@ def test_ai_connection(provider, key, model, host=""):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def haversine_m(a: dict, b: dict) -> float:
-    """Distance in metres between two {lat, lng} dicts."""
+    """Distância em metros entre dois dicionários {lat, lng}."""
     R = 6_371_000
     dlat = math.radians(b["lat"] - a["lat"])
     dlng = math.radians(b["lng"] - a["lng"])
@@ -357,82 +372,93 @@ def haversine_m(a: dict, b: dict) -> float:
 
 def get_osrm_distance_value(c1: dict, c2: dict, use_cache: bool = True) -> float:
     """
-    Retorna distância de direção em metros entre duas coordenadas via OSRM.
-    Retorna haversine como fallback em caso de falha da API.
+    Retorna distância de direção em metros entre duas coordenadas via OSRM (HTTPS).
+    Retorna haversine como fallback seguro em caso de falha de conexão.
     """
-    # Cria uma chave de cache consistente, independente da ordem de c1 e c2
-    coords_key = tuple(sorted([(c1['lat'], c1['lng']), (c2['lat'], c2['lng'])]))
+    coords_key = tuple(sorted([(round(c1['lat'], 5), round(c1['lng'], 5)), (round(c2['lat'], 5), round(c2['lng'], 5))]))
     
     if use_cache and coords_key in st.session_state._osrm_distance_cache:
         return st.session_state._osrm_distance_cache[coords_key]
 
-    url = f"http://router.project-osrm.org/route/v1/driving/{c1['lng']},{c1['lat']};{c2['lng']},{c2['lat']}?overview=false"
+    url = f"https://router.project-osrm.org/route/v1/driving/{c1['lng']},{c1['lat']};{c2['lng']},{c2['lat']}?overview=false"
     try:
-        r = requests.get(url, timeout=2)
+        r = requests.get(url, timeout=2.5)
         if r.status_code == 200:
             data = r.json()
             if "routes" in data and len(data["routes"]) > 0:
                 distance = float(data["routes"][0]["distance"])
                 if use_cache:
                     st.session_state._osrm_distance_cache[coords_key] = distance
-                    # Salva no disco a cada X novas entradas ou a cada Y minutos para evitar I/O excessivo
-                    # Por simplicidade, vamos salvar a cada nova entrada por enquanto.
-                    save_osrm_distance_cache({str(coords_key): distance})
                 return distance
     except:
         pass
     return haversine_m(c1, c2)
 
-def format_whatsapp_list(stops):
-    """Formata a lista de paradas para envio via WhatsApp."""
+def format_whatsapp_list(stops, round_trip: bool = False):
+    """Formata a lista de paradas com todos os volumes detalhados para envio via WhatsApp."""
     text = "🚚 *RotaMax - Lista de Entregas Otimizada*\n\n"
     for i, stop in enumerate(stops, 1):
-        addr = stop["members"][0]["address"]
         lat, lng = stop["centroid"]["lat"], stop["centroid"]["lng"]
         gmaps_link = f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
-        text += f"*{i}.* {addr}\n📍 _Link:_ {gmaps_link}\n\n"
-    text += "\n_Gerado por RotaMax_"
+        is_cluster = len(stop["members"]) > 1
+        tag = f" 📦 *({len(stop['members'])} entregas agrupadas)*" if is_cluster else ""
+        text += f"*{i}. Parada*{tag}\n"
+        for mem in stop["members"]:
+            info = []
+            if mem.get("stop_label"): info.append(f"Etiqueta: {mem['stop_label']}")
+            if mem.get("sequence"): info.append(f"Seq: {mem['sequence']}")
+            prefix = f"[{' | '.join(info)}] " if info else ""
+            text += f"  • {prefix}{mem['address']}\n"
+        text += f"  📍 _Link GPS:_ {gmaps_link}\n\n"
+    if round_trip:
+        text += "🔄 *Retorno ao ponto de partida incluído.*\n\n"
+    text += "_Gerado por RotaMax · Entregas Mais Rápidas e Eficientes_"
     return quote(text)
 
 def get_street_info(addr: str):
-    """Extrai (nome_rua_normalizado, numero) para comparação lógica."""
-    # Regex para pegar "Rua Nome, 123" ou "Rua Nome, nº 123"
+    """Extrai (nome_rua_normalizado, numero) para comparação lógica de mesma rua."""
     match = re.search(r'^([^,]+),\s*(?:nº|num|number)?\s*(\d+)', addr, re.IGNORECASE)
     if match:
-        return match.group(1).strip().lower(), int(match.group(2))
+        raw_street = match.group(1).strip().lower()
+        # Normaliza abreviações comuns de logradouro no Brasil
+        raw_street = re.sub(r'^(?:r\.|r\b)\s*', 'rua ', raw_street)
+        raw_street = re.sub(r'^(?:av\.|av\b)\s*', 'avenida ', raw_street)
+        raw_street = re.sub(r'^(?:est\.|estr\.|est\b|estr\b)\s*', 'estrada ', raw_street)
+        raw_street = re.sub(r'^(?:rod\.|rod\b)\s*', 'rodovia ', raw_street)
+        raw_street = re.sub(r'^(?:trav\.|trav\b)\s*', 'travessa ', raw_street)
+        raw_street = re.sub(r'^(?:pça\.|pca\.|praca)\s*', 'praça ', raw_street)
+        raw_street = re.sub(r'^(?:al\.|al\b)\s*', 'alameda ', raw_street)
+        return raw_street.strip(), int(match.group(2))
     return None, None
 
 def cluster_points(points: list, threshold_m: float = 100.0) -> list:
     """
-    Group points within `threshold_m` metres together.
-    Returns list of clusters, each with 'centroid', 'members', 'is_cluster'.
+    Agrupa pontos dentro do raio `threshold_m` em uma mesma parada.
+    Regra de Negócio: Não agrupa se for a mesma rua e a diferença de numeração for > 100.
+    Elimina chamadas lentas de rede no laço para máxima fluidez.
     """
-    visited = [False] * len(points)
+    n = len(points)
+    visited = [False] * n
     clusters = []
+    street_infos = [get_street_info(p["address"]) for p in points]
 
-    for i in range(len(points)):
+    for i in range(n):
         if visited[i]:
             continue
         group = [i]
         visited[i] = True
-        street_i, num_i = get_street_info(points[i]["address"])
+        s_i, n_i = street_infos[i]
 
-        for j in range(i + 1, len(points)):
+        for j in range(i + 1, n):
             if not visited[j] and haversine_m(points[i]["coords"], points[j]["coords"]) <= threshold_m:
-                # Regra de Negócio: Se for mesma rua e diferença numérica > 100, não agrupa
-                street_j, num_j = get_street_info(points[j]["address"])
-                if street_i and street_j and street_i == street_j and num_i is not None and num_j is not None and abs(num_i - num_j) > 100:
-                    continue
-                
-                # Regra de Trânsito (OSRM):
-                # Se a distância de carro for muito maior que o raio (ex: barreira física, contorno longo), não agrupa.
-                # Tolerância: 3x o raio linear (ex: raio 100m -> aceita até 300m de direção)
-                dist_drive = get_osrm_distance_value(points[i]["coords"], points[j]["coords"])
-                if dist_drive > (threshold_m * 3.0):
+                s_j, n_j = street_infos[j]
+                # Se for a mesma rua e diferença de número for > 100, não agrupa
+                if s_i and s_j and s_i == s_j and n_i is not None and n_j is not None and abs(n_i - n_j) > 100:
                     continue
 
                 group.append(j)
                 visited[j] = True
+
         avg_lat = sum(points[k]["coords"]["lat"] for k in group) / len(group)
         avg_lng = sum(points[k]["coords"]["lng"] for k in group) / len(group)
         clusters.append({
@@ -444,30 +470,24 @@ def cluster_points(points: list, threshold_m: float = 100.0) -> list:
 
 def cluster_points_dbscan(points: list, eps_m: float = 100.0, min_samples: int = 2) -> list:
     """
-    Agrupamento baseado em densidade (DBSCAN) com matriz de distância customizada.
+    Agrupamento baseado em densidade (DBSCAN) com matriz de distância geográfica customizada.
     Respeita a regra de numeração de rua (>100).
     """
     n = len(points)
     if n == 0: return []
 
-    # Pre-computa informações de rua
     street_infos = [get_street_info(p["address"]) for p in points]
-    
-    # Constrói matriz de distância
     dist_matrix = np.zeros((n, n))
+
     for i in range(n):
         for j in range(i + 1, n):
             d = haversine_m(points[i]["coords"], points[j]["coords"])
-            
-            # Aplica penalidade se violar regra de numeração de rua
             s_i, n_i = street_infos[i]
             s_j, n_j = street_infos[j]
             if s_i and s_j and s_i == s_j and n_i is not None and n_j is not None and abs(n_i - n_j) > 100:
-                d = 1e6 # Infinito
-
+                d = 1e6  # Penalidade para impedir agrupamento
             dist_matrix[i, j] = dist_matrix[j, i] = d
 
-    # Executa DBSCAN
     db = DBSCAN(eps=eps_m, min_samples=min_samples, metric='precomputed')
     labels = db.fit_predict(dist_matrix)
     
@@ -475,7 +495,6 @@ def cluster_points_dbscan(points: list, eps_m: float = 100.0, min_samples: int =
     unique_labels = set(labels)
     for lbl in unique_labels:
         if lbl == -1:
-            # Ruído (Noise) -> vira cluster individual
             noise_indices = [i for i, x in enumerate(labels) if x == -1]
             for idx in noise_indices:
                 clusters.append({
@@ -486,10 +505,8 @@ def cluster_points_dbscan(points: list, eps_m: float = 100.0, min_samples: int =
         else:
             indices = [i for i, x in enumerate(labels) if x == lbl]
             group = [points[i] for i in indices]
-            
             avg_lat = sum(p["coords"]["lat"] for p in group) / len(group)
             avg_lng = sum(p["coords"]["lng"] for p in group) / len(group)
-            
             clusters.append({
                 "centroid": {"lat": avg_lat, "lng": avg_lng},
                 "members": group,
@@ -498,12 +515,12 @@ def cluster_points_dbscan(points: list, eps_m: float = 100.0, min_samples: int =
     return clusters
 
 def cluster_points_kmeans(points: list, k: int) -> list:
-    """Agrupamento K-Means simples baseado em coordenadas."""
+    """Agrupamento K-Means geográfico."""
     if not points: return []
     if k > len(points): k = len(points)
     
     X = np.array([[p["coords"]["lat"], p["coords"]["lng"]] for p in points])
-    kmeans = KMeans(n_clusters=k, n_init=10)
+    kmeans = KMeans(n_clusters=k, n_init=10, random_state=42)
     labels = kmeans.fit_predict(X)
     
     clusters = []
@@ -513,17 +530,56 @@ def cluster_points_kmeans(points: list, k: int) -> list:
         group = [points[i] for i in indices]
         center = kmeans.cluster_centers_[lbl]
         clusters.append({
-            "centroid": {"lat": center[0], "lng": center[1]},
+            "centroid": {"lat": float(center[0]), "lng": float(center[1])},
             "members": group,
             "is_cluster": len(group) > 1
         })
     return clusters
 
-def solve_tsp_nn(origin: dict, clusters: list, use_osrm: bool = False) -> list:
+def tsp_2opt(stops: list, origin: dict, round_trip: bool = False, max_iterations: int = 150) -> list:
     """
-    Heurística do Vizinho Mais Próximo para o TSP.
-    Melhoria: Usa Haversine por padrão para evitar milhares de chamadas de API (lento).
+    Refinamento 2-Opt para o TSP: remove cruzamentos de trajeto e reduz quilometragem e tempo.
     """
+    if len(stops) <= 2:
+        return stops
+
+    def calc_route_dist(route):
+        d = haversine_m(origin, route[0]["centroid"])
+        for i in range(len(route) - 1):
+            d += haversine_m(route[i]["centroid"], route[i+1]["centroid"])
+        if round_trip:
+            d += haversine_m(route[-1]["centroid"], origin)
+        return d
+
+    best = list(stops)
+    best_dist = calc_route_dist(best)
+    improved = True
+    iteration = 0
+
+    while improved and iteration < max_iterations:
+        improved = False
+        iteration += 1
+        for i in range(len(best) - 1):
+            for j in range(i + 1, len(best)):
+                # Inverte o segmento entre i e j
+                new_route = best[:i] + best[i:j+1][::-1] + best[j+1:]
+                new_dist = calc_route_dist(new_route)
+                if new_dist < best_dist - 0.5:
+                    best = new_route
+                    best_dist = new_dist
+                    improved = True
+                    break
+            if improved:
+                break
+    return best
+
+def solve_tsp_nn(origin: dict, clusters: list, use_osrm: bool = False, round_trip: bool = False) -> list:
+    """
+    Resolve o Problema do Caixeiro Viajante (TSP) usando Heurística do Vizinho Mais Próximo
+    seguida de refinamento local 2-Opt para eliminar nós e curvas desnecessárias.
+    """
+    if not clusters:
+        return []
     remaining = list(range(len(clusters)))
     route = []
     current = origin
@@ -534,28 +590,29 @@ def solve_tsp_nn(origin: dict, clusters: list, use_osrm: bool = False) -> list:
         route.append(clusters[nearest_idx])
         current = clusters[nearest_idx]["centroid"]
         remaining.remove(nearest_idx)
-    return route
 
-def total_distance_km(origin: dict, stops: list) -> float:
-    dist = 0.0
-    prev = origin
-    for s in stops:
-        dist += haversine_m(prev, s["centroid"])
-        prev = s["centroid"]
+    # Aplica otimização 2-Opt
+    return tsp_2opt(route, origin, round_trip=round_trip)
 
-    # Se o TSP foi desativado e há paradas, usa OSRM para o cálculo total
-    if not st.session_state.use_tsp and stops:
-        osrm_total_dist = get_osrm_distance_value(origin, stops[0]["centroid"])
-        for i in range(len(stops) - 1):
-            osrm_total_dist += get_osrm_distance_value(stops[i]["centroid"], stops[i+1]["centroid"])
-        dist = osrm_total_dist
-    return dist / 1000 # Retorna em KM
+def total_distance_km(origin: dict, stops: list, round_trip: bool = False) -> float:
+    """Calcula a distância total estimada da rota em quilômetros com fator urbano."""
+    if not stops:
+        return 0.0
+    dist = haversine_m(origin, stops[0]["centroid"])
+    for i in range(len(stops) - 1):
+        dist += haversine_m(stops[i]["centroid"], stops[i+1]["centroid"])
+    if round_trip:
+        dist += haversine_m(stops[-1]["centroid"], origin)
+
+    # Fator de desvio urbano (~1.25x sobre Haversine linear)
+    urban_factor = 1.25
+    return (dist * urban_factor) / 1000.0
 
 def perform_clustering(points: list, algo: str, thresh: float, k: int, min_samples: int) -> list:
-    """Centraliza a lógica de agrupamento (Etiqueta + Geográfico)."""
+    """Centraliza a lógica de agrupamento (Etiqueta Shopee/Logística + Geográfico)."""
     if not points: return []
     
-    # 1. Agrupamento por ETIQUETA (Prioridade Máxima)
+    # 1. Agrupamento por ETIQUETA (Prioridade Máxima para entregas pré-roteadas)
     labeled_groups = {}
     remaining_points = []
     for p in points:
@@ -588,12 +645,26 @@ def perform_clustering(points: list, algo: str, thresh: float, k: int, min_sampl
         
     return clusters
 
-def get_cargo_zone(stop_idx: int) -> str:
-    """Define a zona de carregamento baseada na ordem de entrega (Lógica do car_load.py)."""
-    if 1 <= stop_idx <= 8: return "Banco Carona"
-    elif 9 <= stop_idx <= 20: return "Banco Traseiro"
-    elif 21 <= stop_idx <= 34: return "Porta-malas (Meio)"
-    else: return "Porta-malas (Fundo)"
+def get_cargo_zone(stop_idx: int, total_stops: int = 40) -> str:
+    """
+    Define a zona de carregamento no veículo baseada na ordem de entrega e total de paradas.
+    Lógica LIFO (Last In, First Out):
+      - Primeiras 20% das paradas -> Banco Carona (acesso imediato)
+      - Seguintes 30% -> Banco Traseiro
+      - Seguintes 30% -> Porta-malas (Meio)
+      - Últimas 20% -> Porta-malas (Fundo)
+    """
+    if total_stops <= 0:
+        return "Porta-malas (Meio)"
+    pct = stop_idx / total_stops
+    if pct <= 0.20:
+        return "Banco Carona"
+    elif pct <= 0.50:
+        return "Banco Traseiro"
+    elif pct <= 0.80:
+        return "Porta-malas (Meio)"
+    else:
+        return "Porta-malas (Fundo)"
 
 def expand_multi_addresses(raw_list: list[str]) -> list[str]:
     """
@@ -766,10 +837,10 @@ def geocode_reverse(lat_data, long_data) -> Optional[dict]:
 # ─────────────────────────────────────────────────────────────────────────────
 # GEMINI AI — EXTRACT ADDRESSES FROM IMAGE
 # ─────────────────────────────────────────────────────────────────────────────
-def normalize_address(addr: str) -> str:
+def normalize_address(addr: str, context: str = "") -> str:
     addr = addr.strip()
 
-    # Remove complementos comuns
+    # Remove complementos comuns que prejudicam geocodificação
     addr = re.split(
         r",\s*(apto|apartamento|bloco|edif[ií]cio|edificio|apt\.?|bl\.?|fundos|loja).*",
         addr,
@@ -782,14 +853,16 @@ def normalize_address(addr: str) -> str:
     # Mantém "Casa 02" se tiver número
     addr = re.sub(r",\s*Casa\s+(\d+).*", r", Casa \1", addr, flags=re.IGNORECASE)
 
-    # Remove qualquer sobra depois disso
+    # Remove pontuação residual
     addr = addr.strip().rstrip(",")
 
-    # Garante formato final
-    # Verifica se já possui Juiz de Fora para evitar duplicação
-    if "juiz de fora" not in addr.lower():
-        return f"{addr}, Juiz de Fora"
-    
+    # Se um contexto de cidade for fornecido e ainda não estiver no endereço, adiciona
+    if context:
+        ctx_clean = context.strip()
+        city_main = ctx_clean.split(",")[0].strip().lower()
+        if city_main and city_main not in addr.lower():
+            return f"{addr}, {ctx_clean}"
+
     return addr
 
 
@@ -814,14 +887,14 @@ def extract_addresses_from_image_gemini(image_bytes: bytes, media_type: str, api
         "contents": [{
             "parts": [
                 {"text": (
-                        "Extraia TODOS os endereços postais desta imagem.\n"
-                        "Retorne SOMENTE rua e número.\n"
-                        "Remova qualquer complemento como: apartamento, apto, bloco, edifício, fundos, loja.\n"
+                        "Extraia TODOS os endereços postais visíveis nesta imagem de entrega.\n"
+                        "Retorne SOMENTE logradouro (rua/avenida) e número.\n"
+                        "Remova complementos como: apartamento, apto, bloco, edifício, fundos, loja.\n"
                         "Exemplo:\n"
                         "Entrada: Rua X, 123, Apto 202\n"
                         "Saída: Rua X, 123\n\n"
                         "Se houver 'Casa' com número (ex: Casa 02), mantenha.\n"
-                        "Adicione ' , Juiz de Fora' ao final de cada endereço.\n\n"
+                        "Se a cidade/bairro estiver explícita na etiqueta, inclua.\n\n"
                         "Retorne no formato JSON:\n"
                         "{\"enderecos\": [\"endereço 1\", \"endereço 2\"]}\n"
                         "NÃO inclua texto fora do JSON."
@@ -835,10 +908,10 @@ def extract_addresses_from_image_gemini(image_bytes: bytes, media_type: str, api
             ]
         }]
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     resp = requests.post(
         url,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         json=payload,
         timeout=30,
     )
@@ -952,10 +1025,10 @@ def extract_addresses_from_csv(file_bytes: bytes, filename: str) -> list[str]:
 
     return df[chosen_col].dropna().astype(str).str.strip().tolist()
 
-def extract_data_from_xlsx(file_bytes: bytes) -> list[dict]:
+def extract_data_from_xlsx(file_bytes: bytes, default_city: str = "") -> list[dict]:
     """
-    Extrai endereços e coordenadas de um arquivo Excel.
-    Retorna uma lista de dicionários com chaves: address, lat, lng.
+    Extrai endereços e coordenadas de um arquivo Excel (Shopee / Logística).
+    Retorna lista de dicionários com chaves: address, lat, lng, extra_info, stop_label, sequence.
     """
     try:
         df = pd.read_excel(io.BytesIO(file_bytes))
@@ -966,36 +1039,51 @@ def extract_data_from_xlsx(file_bytes: bytes) -> list[dict]:
     cols = df.columns.tolist()
     
     # Mapeamento flexível de colunas
-    addr_col = next((c for c in cols if any(k in c.lower() for k in ["endereco", "endereço", "address", "rua", "Destination Address"])), None)
+    addr_col = next((c for c in cols if any(k in c.lower() for k in ["endereco", "endereço", "address", "rua", "destination address"])), None)
     city_col = next((c for c in cols if any(k in c.lower() for k in ["cidade", "city"])), None)
-    bairro = next((c for c in cols if any(k in c.lower() for k in ["bairro"])), None)
+    bairro_col = next((c for c in cols if any(k in c.lower() for k in ["bairro", "neighborhood", "district"])), None)
     lat_col = next((c for c in cols if any(k in c.lower() for k in ["lat", "latitude"])), None)
     lng_col = next((c for c in cols if any(k in c.lower() for k in ["lng", "long", "longitude"])), None)
     info_col = next((c for c in cols if any(k in c.lower() for k in ["nome", "cliente", "pedido", "order"])), None)
     stop_col = next((c for c in cols if any(k in c.lower() for k in ["stop"])), None)
     sequence_col = next((c for c in cols if any(k in c.lower() for k in ["sequence"])), None)
 
-
-    
-
     results = []
     for _, row in df.iterrows():
-        addr = str(row[addr_col]).strip() if addr_col and pd.notnull(row[addr_col]) else ""
-        if not addr: continue
+        raw_addr = str(row[addr_col]).strip() if addr_col and pd.notnull(row[addr_col]) else ""
+        if not raw_addr: continue
 
-        # Captura o metadado (ID/Nome) separadamente para não poluir a busca
+        # Enriquece com bairro e cidade se disponíveis na planilha e ausentes do endereço
+        extra_ctx = []
+        if bairro_col and pd.notnull(row[bairro_col]):
+            b_val = str(row[bairro_col]).strip()
+            if b_val and b_val.lower() not in raw_addr.lower():
+                extra_ctx.append(b_val)
+        if city_col and pd.notnull(row[city_col]):
+            c_val = str(row[city_col]).strip()
+            if c_val and c_val.lower() not in raw_addr.lower():
+                extra_ctx.append(c_val)
+        elif default_city and default_city.split(",")[0].strip().lower() not in raw_addr.lower():
+            extra_ctx.append(default_city.strip())
+
+        ctx_str = ", ".join(extra_ctx)
+        normalized = normalize_address(raw_addr, context=ctx_str)
+
         extra_info = str(row[info_col]).strip() if info_col and pd.notnull(row[info_col]) else None
         stop_val = str(row[stop_col]).strip() if stop_col and pd.notnull(row[stop_col]) else None
         seq_val = str(row[sequence_col]).strip() if sequence_col and pd.notnull(row[sequence_col]) else None
         
+        lat_val = float(row[lat_col]) if lat_col and pd.notnull(row[lat_col]) else None
+        lng_val = float(row[lng_col]) if lng_col and pd.notnull(row[lng_col]) else None
+
         results.append({
-            "address": normalize_address(addr),
-            "lat": float(row[lat_col]) if lat_col and pd.notnull(row[lat_col]) else None,
-            "lng": float(row[lng_col]) if lng_col and pd.notnull(row[lng_col]) else None,
+            "address": normalized,
+            "lat": lat_val,
+            "lng": lng_val,
             "extra_info": extra_info,
             "stop_label": stop_val,
             "sequence": seq_val,
-            "original_addr": addr
+            "original_addr": raw_addr
         })
     return results
 
@@ -1094,15 +1182,22 @@ def load_autosave():
 
 def get_osrm_route(coordinates: list) -> Optional[dict]:
     """
-    Obtém a geometria da rota via OSRM para desenhar nas ruas.
+    Obtém a geometria da rota via OSRM (HTTPS) para desenhar nas ruas.
     coordinates: lista de tuplas (lat, lon).
     """
     if len(coordinates) < 2:
         return None
     
-    # OSRM espera "lon,lat"
+    # Se houver mais de 70 coordenadas, amostra para não exceder limites de URL HTTP
+    if len(coordinates) > 70:
+        step = max(1, len(coordinates) // 60)
+        sampled = coordinates[::step]
+        if coordinates[-1] not in sampled:
+            sampled.append(coordinates[-1])
+        coordinates = sampled
+
     locs = ";".join([f"{lon},{lat}" for lat, lon in coordinates])
-    url = f"http://router.project-osrm.org/route/v1/driving/{locs}?overview=full&geometries=geojson"
+    url = f"https://router.project-osrm.org/route/v1/driving/{locs}?overview=full&geometries=geojson"
     
     try:
         r = requests.get(url, timeout=5)
@@ -1119,10 +1214,11 @@ def build_map(origin: dict, stops: list) -> folium.Map:
     m = folium.Map(location=center, zoom_start=13, tiles="OpenStreetMap")
 
     # Origin
+    origin_label = html.escape(str(origin.get('label', 'Partida')))
     folium.Marker(
         location=[origin["lat"], origin["lng"]],
-        popup=folium.Popup("<b>🏠 Partida</b>", max_width=200),
-        tooltip=f"Partida: {origin.get('label', 'Inicio')}",
+        popup=folium.Popup(f"<b>🏠 {origin_label}</b>", max_width=200),
+        tooltip=f"Partida: {origin_label}",
         icon=folium.Icon(color="black", icon="home", prefix="fa"),
         z_index_offset=1000
     ).add_to(m)
@@ -1132,6 +1228,9 @@ def build_map(origin: dict, stops: list) -> folium.Map:
     for s in stops:
         route_coords.append((s["centroid"]["lat"], s["centroid"]["lng"]))
     
+    if st.session_state.get("round_trip", False) and len(stops) > 0:
+        route_coords.append((origin["lat"], origin["lng"]))
+    
     # Tenta rota via ruas (OSRM), senão fallback para linha reta
     route_geometry = get_osrm_route(route_coords)
     
@@ -1140,7 +1239,6 @@ def build_map(origin: dict, stops: list) -> folium.Map:
 
     # Sempre adiciona a PolyLine como backup ou guia visual (ajustando opacidade se GeoJson existir)
     folium.PolyLine(route_coords, color="#00b8ff", weight=3, opacity=0.5 if route_geometry else 0.8, dash_array="10 5").add_to(m)
-
 
     # Stop markers
     for i, stop in enumerate(stops, start=1):
@@ -1163,11 +1261,12 @@ def build_map(origin: dict, stops: list) -> folium.Map:
         members_html = ""
         for mem in stop["members"]:
             info_p = []
-            if mem.get("stop_label"): info_p.append(f"Etiqueta: {mem['stop_label']}")
-            if mem.get("sequence"): info_p.append(f"Seq: {mem['sequence']}")
-            if mem.get("extra_info"): info_p.append(str(mem["extra_info"]))
+            if mem.get("stop_label"): info_p.append(f"Etiqueta: {html.escape(str(mem['stop_label']))}")
+            if mem.get("sequence"): info_p.append(f"Seq: {html.escape(str(mem['sequence']))}")
+            if mem.get("extra_info"): info_p.append(html.escape(str(mem["extra_info"])))
             prefix = f"<b>[{' | '.join(info_p)}]</b> " if info_p else ""
-            members_html += f"<li style='margin:2px 0;font-size:12px'>{prefix}{mem['address']}</li>"
+            escaped_addr = html.escape(str(mem.get('address', '')))
+            members_html += f"<li style='margin:2px 0;font-size:12px'>{prefix}{escaped_addr}</li>"
 
         # URLs de navegação para o Popup
         lat, lng = stop['centroid']['lat'], stop['centroid']['lng']
@@ -1259,6 +1358,21 @@ def build_gmaps_url(origin: dict, stops: list) -> str:
     dest = f"{stops[-1]['centroid']['lat']},{stops[-1]['centroid']['lng']}" if stops else org
     parts = [org] + waypoints + [dest]
     return "https://www.google.com/maps/dir/" + "/".join(parts)
+
+def build_segmented_gmaps_urls(origin: dict, stops: list) -> list:
+    """Divide paradas em lotes de até 9 waypoints para compatibilidade total com o Google Maps."""
+    if not stops:
+        return []
+    segments = []
+    chunk_size = 9
+    for i in range(0, len(stops), chunk_size):
+        chunk = stops[i:i + chunk_size]
+        start_idx = i + 1
+        end_idx = i + len(chunk)
+        seg_origin = origin if i == 0 else stops[i - 1]["centroid"]
+        seg_url = build_gmaps_url(seg_origin, chunk)
+        segments.append((f"🌐 Google Maps (Paradas {start_idx}–{end_idx})", seg_url))
+    return segments
 
 # ─────────────────────────────────────────────────────────────────────────────
 # WAZE URL
@@ -1371,48 +1485,41 @@ with st.sidebar:
     # ── GPS AUTOMÁTICO ──
     st.markdown('<div class="card-title">Obter minha Localização</div>', unsafe_allow_html=True)
 
-    # Inicializa o estado dos inputs de GPS se não existirem, para evitar conflito com o `value`
-    if 'lat_in' not in st.session_state:
+    # Inicializa o estado dos inputs de GPS se não existirem
+    if 'lat_in' not in st.session_state or st.session_state.lat_in is None:
         st.session_state.lat_in = env_lat
-    if 'lng_in' not in st.session_state:
+    if 'lng_in' not in st.session_state or st.session_state.lng_in is None:
         st.session_state.lng_in = env_lng
 
-    if st.session_state["lat_in"] and   st.session_state["lng_in"] not in st.session_state:
-        geo_loc = get_geolocation(component_key='get_gps_loc')
-        geo_data = geo_loc["coords"] if geo_loc else None
-        geo_data_lat = geo_data["latitude"] if geo_data else None
-        geo_data_lng = geo_data["longitude"] if geo_data else None
-        if geo_loc:
-            st.session_state["lat_in"] = geo_data_lat
-            st.session_state["lng_in"] = geo_data_lng
-            
-        st.caption("Localização Capturada:")
-        addr_geo_loc = geocode_reverse( st.session_state["lat_in"], st.session_state["lng_in"])
-        if addr_geo_loc:            
-            if "features" in addr_geo_loc and len(addr_geo_loc["features"]) > 0:
-                properties = addr_geo_loc["features"][0].get("properties", {})
-                geocoding = properties.get("geocoding", {})
-                label = geocoding.get("name", "Endereço não identificado")
-                bairro = geocoding.get("district", "Bairro não identificado")
-                city = geocoding.get("city", "Cidade não identificada")
-                state = geocoding.get("state", "Estado não identificado")
-                st.write(f"📍 {label} - {bairro}")
-                st.caption(f"{city} - {state}")
-            else:
-                st.write("Endereço não identificado")
+    geo_loc = get_geolocation(component_key='get_gps_loc')
+    if geo_loc and isinstance(geo_loc, dict) and "coords" in geo_loc and geo_loc["coords"]:
+        geo_data_lat = geo_loc["coords"].get("latitude")
+        geo_data_lng = geo_loc["coords"].get("longitude")
+        if geo_data_lat and geo_data_lng:
+            if round(geo_data_lat, 4) != round(float(st.session_state.lat_in), 4) or round(geo_data_lng, 4) != round(float(st.session_state.lng_in), 4):
+                st.session_state.lat_in = geo_data_lat
+                st.session_state.lng_in = geo_data_lng
+                addr_geo_loc = geocode_reverse(geo_data_lat, geo_data_lng)
+                if addr_geo_loc and "features" in addr_geo_loc and len(addr_geo_loc["features"]) > 0:
+                    properties = addr_geo_loc["features"][0].get("properties", {})
+                    geocoding = properties.get("geocoding", {})
+                    label = geocoding.get("name", "Local Capturado")
+                    bairro = geocoding.get("district", "")
+                    city = geocoding.get("city", "")
+                    st.caption(f"📍 GPS: {label}{f' - {bairro}' if bairro else ''} ({city})")
+
     col_gps1, col_gps2 = st.columns([1, 1])
     with col_gps1:
-        lat_in = st.number_input("Latitude", value=st.session_state.lat_in, format="%.5f", key="lat_in")
+        lat_in = st.number_input("Latitude", value=float(st.session_state.lat_in), format="%.5f", key="lat_in_input")
     with col_gps2:
-        lng_in = st.number_input("Longitude", value=st.session_state.lng_in, format="%.5f", key="lng_in")
+        lng_in = st.number_input("Longitude", value=float(st.session_state.lng_in), format="%.5f", key="lng_in_input")
 
-   
     if lat_in != 0.0 and lng_in != 0.0:
         st.session_state.origin_coords = {"lat": lat_in, "lng": lng_in}
         st.session_state.origin_label = f"GPS ({lat_in:.5f}, {lng_in:.5f})"
-        st.success("Coordenadas GPS salvas!")
+        st.success("Coordenadas GPS ativas!")
     else:
-        st.session_state.origin_coords = None # Limpa se os valores forem inválidos
+        st.session_state.origin_coords = None
         st.warning("Preencha lat/lng válidos.")
 
     st.divider()
@@ -1502,38 +1609,42 @@ with st.sidebar:
     # ── CLUSTERING THRESHOLD ─────────────────────────────────────────────────
     st.markdown('<div class="card-title">Parâmetros Clusterização</div>', unsafe_allow_html=True)
     
-    clustering_algo = st.selectbox("Algoritmo de Agrupamento", ["Simples (Greedy)", "DBSCAN", "K-Means"], key="clustering_algo", index=0, help="Algoritimo para junção de endereços em paradas unicas(Cluster)")
+    clustering_algo = st.selectbox(
+        "Algoritmo de Agrupamento", 
+        ["Simples (Greedy)", "DBSCAN", "K-Means"], 
+        key="clustering_algo", 
+        index=0, 
+        help="Algoritmo para junção de endereços em paradas únicas (Cluster)"
+    )
 
-    st.session_state.use_tsp = st.checkbox("Otimizar Ordem (TSP)", value=True, help="Se marcado, calcula a melhor sequência de entrega. Se desmarcado, mantém a ordem do upload.")
+    st.session_state.use_tsp = st.checkbox("Otimizar Ordem (TSP + 2-Opt)", value=st.session_state.get("use_tsp", True), help="Calcula a sequência mais rápida eliminando cruzamentos desnecessários.")
+    st.session_state.round_trip = st.checkbox("Retornar à Base (Circuito Fechado)", value=st.session_state.get("round_trip", False), help="Se marcado, calcula o retorno ao ponto de partida. Se desmarcado, encerra na última entrega.")
 
-    cluster_thresh = 60
+    cluster_thresh = 60.0
     min_samples = 2
     kmeans_k = 5
     
     if clustering_algo == "Simples (Greedy)":
-        cluster_thresh = st.slider("Raio de agrupamento (metros)", 25, 200, 50, 10)
+        cluster_thresh = float(st.slider("Raio de agrupamento (metros)", 25, 200, 50, 10, help="Distância máxima a pé para juntar entregas no mesmo ponto."))
     elif clustering_algo == "DBSCAN":
-        cluster_thresh = st.slider("Raio (eps) metros", 25, 200, 50, 10)
-        min_samples = st.slider("Mínimo de Pontos (MinPts)", 1, 5, 2)
+        cluster_thresh = float(st.slider("Raio (eps) metros", 25, 200, 50, 10, help="Raio de vizinhança densa."))
+        min_samples = st.slider("Mínimo de Pontos (MinPts)", 1, 5, 2, help="Mínimo de encomendas para formar um grupo.")
     elif clustering_algo == "K-Means":
-        # Garante que k não seja maior que o número de endereços disponíveis
-        # e que seja no mínimo 1 se houver endereços.
-        # Se não houver endereços, k pode ser 1 (ou 0, dependendo da lógica)
-        max_k = len(st.session_state.addresses) if st.session_state.addresses else 10
-        kmeans_k = st.slider("Número de Paradas (K)", 1, max(2, max_k), max(1, max_k//3))
-    
+        # Correção da faixa do slider para evitar inconsistência de limite (min > max)
+        total_addr = len(st.session_state.addresses) if st.session_state.addresses else 10
+        max_k = max(2, total_addr)
+        default_k = max(1, min(5, total_addr // 2 if total_addr > 1 else 1))
+        kmeans_k = st.slider("Número de Paradas (K)", 1, max_k, default_k, help="Quantidade desejada de paradas agrupadas.")
 
     if st.button("🔄 Otimizar via Sidebar", type="primary", use_container_width=True, help="Aplica os filtros de clusterização e recalcula a rota."):
         if st.session_state.addresses and st.session_state.origin_coords:
-            with st.spinner("Recalculando..."):
-                # Reutiliza a lógica de geocodificação cacheada
+            with st.spinner("Recalculando rota..."):
                 session_cache = {p["address"]: p for p in st.session_state.geocoded_points}
                 points = []
                 for addr in st.session_state.addresses:
                     if addr in session_cache:
                         points.append(session_cache[addr])
                     else:
-                        # Tenta geocode rápido se não estiver no cache
                         coords = geocode(addr, context=city_context)
                         if coords:
                             pt_obj = {"address": addr, "coords": {"lat": coords["lat"], "lng": coords["lng"]}, "type": "exact", "display": coords["display"]}
@@ -1544,9 +1655,10 @@ with st.sidebar:
                 valid_pts = [p for p in points if p.get("type") != "error"]
                 if valid_pts:
                     new_clusters = perform_clustering(valid_pts, clustering_algo, cluster_thresh, kmeans_k, min_samples)
-                    st.session_state.stops = solve_tsp_nn(st.session_state.origin_coords, new_clusters) if st.session_state.use_tsp else new_clusters
+                    st.session_state.stops = solve_tsp_nn(st.session_state.origin_coords, new_clusters, round_trip=st.session_state.round_trip) if st.session_state.use_tsp else new_clusters
                     st.session_state.geocoded_points = points
                     st.session_state.route_ready = True
+                    autosave_session()
                     st.rerun()
         else:
             st.error("Adicione endereços e ponto de partida primeiro.")
@@ -1644,39 +1756,30 @@ if not st.session_state.route_ready:
                 st.success(f"CSV processado: {len(addrs)} endereços.")
                 del raw
             elif f.name.lower().endswith(".xlsx"):
-                data_list = extract_data_from_xlsx(raw)
+                data_list = extract_data_from_xlsx(raw, default_city=city_context)
                 count_coords = 0
                 for item in data_list:
                     addr = item["address"]
                     if addr not in st.session_state.addresses:
                         st.session_state.addresses.append(addr)
-                        # Se já tem coordenadas, injeta direto no cache de geocodificação da sessão
-                        if item["lat"] is not None and item["lng"] is not None:
-                            pt_obj = {
-                                "address": addr,
-                                "coords": {"lat": item["lat"], "lng": item["lng"]},
-                                "type": "exact",
-                                "display": addr,
-                                "extra_info": item.get("extra_info"),
-                                "stop_label": item.get("stop_label"),
-                                "sequence": item.get("sequence")
-                            }
-                            st.session_state.geocoded_points.append(pt_obj)
-                            count_coords += 1
-                        elif item["lat"] is None and item["lng"] is None:
-                            geocoding = geocode(addr)
-                            if geocoding:
-                                pt_obj = {
-                                    "address": addr,
-                                    "coords": {"lat": geocoding["lat"], "lng": geocoding["lng"]},
-                                    "type": "exact",
-                                    "display": addr,
-                                    "extra_info": item.get("extra_info"),
-                                    "stop_label": item.get("stop_label"),
-                                    "sequence": item.get("sequence")
-                                }
-                                st.session_state.geocoded_points.append(pt_obj)
-                st.toast(f"Excel processado: {len(data_list)} endereços ({count_coords} com GPS).")
+                    # Registra metadados no cache de pontos da sessão sem travar com geocodificação síncrona
+                    pt_obj = {
+                        "address": addr,
+                        "coords": {"lat": item["lat"], "lng": item["lng"]} if item["lat"] is not None and item["lng"] is not None else None,
+                        "type": "exact" if item["lat"] is not None else "pending",
+                        "display": addr,
+                        "extra_info": item.get("extra_info"),
+                        "stop_label": item.get("stop_label"),
+                        "sequence": item.get("sequence")
+                    }
+                    if item["lat"] is not None:
+                        count_coords += 1
+                    existing = next((p for p in st.session_state.geocoded_points if p["address"] == addr), None)
+                    if existing:
+                        existing.update(pt_obj)
+                    else:
+                        st.session_state.geocoded_points.append(pt_obj)
+                st.toast(f"Excel processado: {len(data_list)} endereços ({count_coords} com GPS nativo).")
                 del raw # Libera memória
             else:
                 if provider != "Ollama" and not api_key:
@@ -1709,7 +1812,7 @@ if not st.session_state.route_ready:
                             else:
                                 p_addrs = extract_addresses_from_image(page_bytes, "image/jpeg", api_key, selected_model)
                             
-                            p_final = [normalize_address(a) for a in expand_multi_addresses(p_addrs)]
+                            p_final = [normalize_address(a, context=city_context) for a in expand_multi_addresses(p_addrs)]
                             new_found.extend(p_final)
                             del page_bytes, buf # Limpeza agressiva
                     except Exception as e:
@@ -1731,7 +1834,7 @@ if not st.session_state.route_ready:
                         else:
                             addrs = extract_addresses_from_image(optimized_raw, mime, api_key, selected_model)
 
-                        addrs_final = [normalize_address(a) for a in expand_multi_addresses(addrs)]
+                        addrs_final = [normalize_address(a, context=city_context) for a in expand_multi_addresses(addrs)]
                         new_found.extend(addrs_final)
                         save_to_cache(file_hash, addrs_final)
                     except Exception as e:
@@ -1745,8 +1848,8 @@ if not st.session_state.route_ready:
         # Deduplicate and add
         before = len(st.session_state.addresses)
         for a in new_found:
-            # Garante normalização final antes de salvar no state (cobre cache e CSV)
-            a = normalize_address(a)
+            # Garante normalização final antes de salvar no state
+            a = normalize_address(a, context=city_context)
             if a and a not in st.session_state.addresses:
                 st.session_state.addresses.append(a)
 
@@ -1780,14 +1883,34 @@ if not st.session_state.route_ready:
                 new_cache_entries = {}
 
                 for addr in addrs:
-                    if addr in session_cache: points.append(session_cache[addr])
-                    elif addr in file_cache:
+                    if addr in session_cache and session_cache[addr].get("coords"):
+                        points.append(session_cache[addr])
+                    elif addr in file_cache and file_cache[addr].get("lat") and file_cache[addr].get("lng"):
                         data = file_cache[addr]
-                        points.append({"address": addr, "coords": {"lat": data["lat"], "lng": data["lng"]}, "type": data.get("type", "approx"), "display": data.get("display")})
+                        meta = session_cache.get(addr, {})
+                        pt_obj = {
+                            "address": addr,
+                            "coords": {"lat": data["lat"], "lng": data["lng"]},
+                            "type": data.get("type", "approx"),
+                            "display": data.get("display", addr),
+                            "extra_info": meta.get("extra_info"),
+                            "stop_label": meta.get("stop_label"),
+                            "sequence": meta.get("sequence")
+                        }
+                        points.append(pt_obj)
                     else:
                         coords = geocode(addr, context=city_context)
+                        meta = session_cache.get(addr, {})
                         if coords:
-                            pt_obj = {"address": addr, "coords": {"lat": coords["lat"], "lng": coords["lng"]}, "type": coords.get("type", "approx"), "display": coords.get("display")}
+                            pt_obj = {
+                                "address": addr,
+                                "coords": {"lat": coords["lat"], "lng": coords["lng"]},
+                                "type": coords.get("type", "approx"),
+                                "display": coords.get("display", addr),
+                                "extra_info": meta.get("extra_info"),
+                                "stop_label": meta.get("stop_label"),
+                                "sequence": meta.get("sequence")
+                            }
                             points.append(pt_obj)
                             new_cache_entries[addr] = pt_obj
                         else:
@@ -1799,7 +1922,7 @@ if not st.session_state.route_ready:
                 
                 if valid_points:
                     clusters = perform_clustering(valid_points, clustering_algo, cluster_thresh, kmeans_k, min_samples)
-                    st.session_state.stops = solve_tsp_nn(origin, clusters) if st.session_state.use_tsp else clusters
+                    st.session_state.stops = solve_tsp_nn(origin, clusters, round_trip=st.session_state.get("round_trip", False)) if st.session_state.use_tsp else clusters
                     st.session_state.geocoded_points = points
                     st.session_state.route_ready = True
                     autosave_session()
@@ -1815,73 +1938,73 @@ else:
     with c_title:
         st.markdown('<div class="card-title">Passo 2: Rota em Execução</div>', unsafe_allow_html=True)
     with c_back:
-        if st.button("⬅️ Novo", help="Voltar para Upload"):
+        if st.button("⬅️ Novo", help="Voltar para Upload", width='stretch'):
             st.session_state.route_ready = False
             st.rerun()
 
     if st.session_state.route_ready and st.session_state.stops and st.session_state.origin_coords:
         with st.container():
-            st.markdown("#### 🗺 Mapa da Rota")
-            # Usar session_state diretamente evita o erro de variável não definida (NameError)
-            fmap = build_map(st.session_state.origin_coords, st.session_state.stops)
-            
-            # 'returned_objects' limita o que volta do frontend. 
-            # Removendo zoom/bounds do retorno evita recarregamento da página ao interagir com o mapa.
-            map_out = st_folium(fmap, width=None, height=480, 
-                                returned_objects=["last_active_drawing"])
-            
-            # Handle Draw Events (Visual Correction)
-            if map_out and map_out.get("last_active_drawing"):
-                drawing = map_out["last_active_drawing"]
-                if drawing["geometry"]["type"] == "Point":
-                    new_lng, new_lat = drawing["geometry"]["coordinates"]
-                    
-                    # Find nearest stop to this new point
-                    # We compare against the current geocoded points
-                    closest_idx = -1
-                    min_dist = float("inf")
-                    
-                    current_points = st.session_state.geocoded_points
-                    for i, pt in enumerate(current_points):
-                        dist = haversine_m(
-                            {"lat": new_lat, "lng": new_lng}, 
-                            {"lat": pt["coords"]["lat"], "lng": pt["coords"]["lng"]}
-                        )
-                        if dist < min_dist:
-                            min_dist = dist
-                            closest_idx = i
-                    
-                    if closest_idx != -1:
-                        target = current_points[closest_idx]
-                        with st.expander("📍 Confirmar Correção Visual", expanded=True):
-                            st.write(f"Deseja mover **{target['address']}** para este novo local?")
-                            st.write(f"Distância do original: {min_dist:.1f}m")
-                            if st.button("✅ Confirmar Nova Posição"):
-                                st.session_state.geocoded_points[closest_idx]["coords"] = {"lat": new_lat, "lng": new_lng}
-                                st.session_state.geocoded_points[closest_idx]["type"] = "manual"
-                                
-                                # Salva correção visual no cache
-                                addr_key = st.session_state.geocoded_points[closest_idx]["address"]
-                                save_geo_cache({addr_key: {
-                                    "lat": new_lat, "lng": new_lng, "type": "manual", 
-                                    "display": st.session_state.geocoded_points[closest_idx].get("display")
-                                }})
-                                
-                                # Recalcula cluster com nova posição
-                                valid_pts = [p for p in st.session_state.geocoded_points if p.get("type") != "error"]
-                                new_clusters = perform_clustering(valid_pts, clustering_algo, cluster_thresh, kmeans_k, min_samples)
-                                st.session_state.stops = solve_tsp_nn(st.session_state.origin_coords, new_clusters) if st.session_state.use_tsp else new_clusters
-                                autosave_session() # Salva após correção visual
-                                st.rerun()
+            tabs_map_page = st.tabs(["🗺 Mapa", "📦 Carga", "📊 Estatísticas"])
+            with tabs_map_page[0]:
+                st.markdown("#### 🗺 Mapa da Rota")
+                # Usar session_state diretamente evita o erro de variável não definida (NameError)
+                fmap = build_map(st.session_state.origin_coords, st.session_state.stops)
+                
+                # 'returned_objects' limita o que volta do frontend. 
+                # Removendo zoom/bounds do retorno evita recarregamento da página ao interagir com o mapa.
+                map_out = st_folium(fmap, width=None, height=480, 
+                                    returned_objects=["last_active_drawing"])
+                
+                # Handle Draw Events (Visual Correction)
+                if map_out and map_out.get("last_active_drawing"):
+                    drawing = map_out["last_active_drawing"]
+                    if drawing["geometry"]["type"] == "Point":
+                        new_lng, new_lat = drawing["geometry"]["coordinates"]
+                        
+                        # Find nearest stop to this new point
+                        # We compare against the current geocoded points
+                        closest_idx = -1
+                        min_dist = float("inf")
+                        
+                        current_points = st.session_state.geocoded_points
+                        for i, pt in enumerate(current_points):
+                            dist = haversine_m(
+                                {"lat": new_lat, "lng": new_lng}, 
+                                {"lat": pt["coords"]["lat"], "lng": pt["coords"]["lng"]}
+                            )
+                            if dist < min_dist:
+                                min_dist = dist
+                                closest_idx = i
+                        
+                        if closest_idx != -1:
+                            target = current_points[closest_idx]
+                            with st.expander("📍 Confirmar Correção Visual", expanded=True):
+                                st.write(f"Deseja mover **{target['address']}** para este novo local?")
+                                st.write(f"Distância do original: {min_dist:.1f}m")
+                                if st.button("✅ Confirmar Nova Posição"):
+                                    st.session_state.geocoded_points[closest_idx]["coords"] = {"lat": new_lat, "lng": new_lng}
+                                    st.session_state.geocoded_points[closest_idx]["type"] = "manual"
+                                    
+                                    # Salva correção visual no cache
+                                    addr_key = st.session_state.geocoded_points[closest_idx]["address"]
+                                    save_geo_cache({addr_key: {
+                                        "lat": new_lat, "lng": new_lng, "type": "manual", 
+                                        "display": st.session_state.geocoded_points[closest_idx].get("display")
+                                    }})
+                                    
+                                    # Recalcula cluster com nova posição
+                                    valid_pts = [p for p in st.session_state.geocoded_points if p.get("type") != "error"]
+                                    new_clusters = perform_clustering(valid_pts, clustering_algo, cluster_thresh, kmeans_k, min_samples)
+                                    st.session_state.stops = solve_tsp_nn(st.session_state.origin_coords, new_clusters, round_trip=st.session_state.get("round_trip", False)) if st.session_state.use_tsp else new_clusters
+                                    autosave_session() # Salva após correção visual
+                                    st.rerun()
 
         # ── INSTRUÇÕES E NAVEGAÇÃO PONTO A PONTO ──
-        st.divider()
-        tab_labels, tab_export = st.tabs(["📦 Carga", "📊 Dados Auxiliares"])       
+        st.divider()     
 
-
-        with tab_labels:
-            st.markdown("### 🏷️ Etiquetas de Carregamento")
-            st.caption("Organize seus volumes seguindo a ordem das paradas e as zonas do veículo.")
+        with tabs_map_page[1]:
+            st.markdown("### 📦 Carga")
+            st.caption("Organize seus volumes seguindo a ordem das paradas e as zonas do veículo (LIFO).")
             
             # Mapeamento de cores para cada zona
             zone_colors = {
@@ -1891,20 +2014,20 @@ else:
                 "Porta-malas (Fundo)": "#ff6b35"  # Vermelho/Coral
             }
 
-            # Agrupamento lógico de itens por zona
-            itens_por_zona = {
-                "Banco Carona": [],
-                "Banco Traseiro": [],
-                "Porta-malas (Meio)": [],
-                "Porta-malas (Fundo)": []
-            }
+            total_stops_count = len(st.session_state.stops)
+
             # Usaremos um dicionário temporário para agrupar por stop_label dentro de cada zona
-            grouped_labels_by_zone = {zona: {} for zona in itens_por_zona.keys()}
+            grouped_labels_by_zone = {
+                "Banco Carona": {},
+                "Banco Traseiro": {},
+                "Porta-malas (Meio)": {},
+                "Porta-malas (Fundo)": {}
+            }
             
             for idx, stop in enumerate(st.session_state.stops, start=1):
-                zona = get_cargo_zone(idx)
+                zona = get_cargo_zone(idx, total_stops=total_stops_count)
                 for member in stop["members"]:
-                    label_id = member.get("stop_label") or member.get("address") # Usar o endereço completo se não houver stop_label
+                    label_id = member.get("stop_label") or member.get("address")
                     
                     if label_id not in grouped_labels_by_zone[zona]:
                         grouped_labels_by_zone[zona][label_id] = {
@@ -1921,34 +2044,34 @@ else:
                     st.markdown(f'<div class="card-title">{zona} ({sum(len(data["paradas"]) for data in labels_group.values())} itens)</div>', unsafe_allow_html=True)
                     cols = st.columns(2)
                     
-                    # Ordena as etiquetas para exibição consistente
                     sorted_labels = sorted(labels_group.items(), key=lambda item: item[0])
 
                     for i, (label_id, data) in enumerate(sorted_labels):
                         with cols[i % 2]:
                             paradas_str = ", ".join(map(str, sorted(set(data["paradas"]))))
                             seq_str = ", ".join(map(str, sorted(set(data["sequencias"])))) if data["sequencias"] else "N/A"
-                            
-                            # Usa a cor definida para a zona
-                            border_color = zone_colors.get(zona, "#00e5a0") # Fallback para verde
-
+                            border_color = zone_colors.get(zona, "#00e5a0")
                             seq_tag = f" | Seq: {seq_str}" if data["sequencias"] else ""
+                            escaped_label = html.escape(str(label_id))
                             st.markdown(f"""
                             <div class="info-card" style="margin-bottom: 8px; padding: 10px; border-left: 3px solid {border_color};">
                                 <div style="font-family: 'Space Mono', monospace; font-size: 0.65rem; color: #5a7090;">Paradas: {paradas_str}{seq_tag}</div>
-                                <div style="font-size: 0.8rem; color: #e8edf5; font-weight: 500; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{label_id}</div>
+                                <div style="font-size: 0.8rem; color: #e8edf5; font-weight: 500; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{escaped_label}</div>
                             </div>
                             """, unsafe_allow_html=True)
                 else:
                     st.caption(f"Zona {zona} está vazia.")
 
-        with tab_export:
+        with tabs_map_page[2]:
+            st.markdown("### 📊 Estatísticas")
+            
             stops = st.session_state.stops
             origin = st.session_state.origin_coords
-            total_km = total_distance_km(origin, stops)
+            is_round_trip = st.session_state.get("round_trip", False)
+            total_km = total_distance_km(origin, stops, round_trip=is_round_trip)
             total_addr = sum(len(s["members"]) for s in stops)
             clusters_count = sum(1 for s in stops if s["is_cluster"])
-            estimated_time_hours = total_km / st.session_state.average_urban_speed_kmh
+            estimated_time_hours = total_km / max(10, st.session_state.average_urban_speed_kmh)
             estimated_time_minutes = estimated_time_hours * 60
 
             # ── 1. MÉTRICAS DETALHADAS ──
@@ -1957,7 +2080,7 @@ else:
                 (len(stops), "Paradas"),
                 (total_addr, "Endereços"),
                 (clusters_count, "Agrupamentos"),
-                (f"{total_km:.1f} km", "Dist. Total"),
+                (f"{total_km:.1f} km", "Dist. Estimada"),
                 (f"{int(estimated_time_hours)}h {int(estimated_time_minutes % 60)}m", "Tempo Est.")
             ]
             for col, (val, lbl) in zip([c1, c2, c3, c4, c5], metrics):
@@ -1968,7 +2091,7 @@ else:
 
             # ── 2. GRÁFICO DE CARGA ──
             st.markdown("#### 📊 Distribuição de Carga")
-            zone_stats = [{"Zona": get_cargo_zone(idx+1), "Volumes": len(s["members"])} for idx, s in enumerate(stops)]
+            zone_stats = [{"Zona": get_cargo_zone(idx+1, total_stops=len(stops)), "Volumes": len(s["members"])} for idx, s in enumerate(stops)]
             df_zones = pd.DataFrame(zone_stats).groupby("Zona")["Volumes"].sum().reset_index()
             st.bar_chart(df_zones, x="Zona", y="Volumes", color="Zona")
 
@@ -1981,28 +2104,27 @@ else:
             with col_exp1:
                 # Relatório PDF/HTML
                 if st.button("📄 Gerar Relatório Completo", type="primary", use_container_width=True):
-                    with st.spinner("Renderizando relatório..."):
+                    with st.spinner("Renderizando relatório seguro..."):
                         m_report = build_map(origin, stops)
                         full_html = m_report.get_root().render()
                         
-                        # Preparação dos dados para o relatório HTML
                         labels_by_zone_pdf = {"Banco Carona": [], "Banco Traseiro": [], "Porta-malas (Meio)": [], "Porta-malas (Fundo)": []}
                         rows_html = ""
                         for i, stop in enumerate(stops, start=1):
-                            current_zone = get_cargo_zone(i)
+                            current_zone = get_cargo_zone(i, total_stops=len(stops))
                             addr_items = ""
                             for mem in stop['members']:
                                 if mem.get("stop_label"): labels_by_zone_pdf[current_zone].append(str(mem["stop_label"]))
-                                addr_items += f"<li>{mem['address']}</li>"
+                                lbl_txt = f"[{html.escape(str(mem['stop_label']))}] " if mem.get("stop_label") else ""
+                                addr_items += f"<li>{lbl_txt}{html.escape(str(mem['address']))}</li>"
                             
                             tag_color = "#00b8ff" if stop["is_cluster"] else "#00e5a0"
                             rows_html += f'<div style="display:flex; border-bottom:1px solid #eee; padding:10px;"><div style="background:{tag_color}; color:white; width:30px; height:30px; border-radius:50%; text-align:center; line-height:30px; margin-right:15px; flex-shrink:0;">{i}</div><div><b>{current_zone}</b><ul>{addr_items}</ul></div></div>'
 
-                        # HTML Content (Simples para compatibilidade APK)
                         custom_content = f"""
                         <div id="report-container" style="padding:20px; font-family:sans-serif;">
                             <h1>Relatório RotaMax</h1>
-                            <p>Paradas: {len(stops)} | Distância: {total_km:.1f}km</p>
+                            <p>Paradas: {len(stops)} | Entregas: {total_addr} | Distância: {total_km:.1f}km {'(Circuito Fechado)' if is_round_trip else ''}</p>
                             <div class="rep-list">{rows_html}</div>
                         </div>"""
                         
@@ -2010,13 +2132,22 @@ else:
                         st.download_button("⬇ Baixar Relatório (HTML)", data=final_html, file_name=f"RotaMax_{datetime.now().strftime('%d%m_%H%M')}.html", mime="text/html", use_container_width=True)
 
             with col_exp2:
-                # Google Maps link
-                gmaps_url = build_gmaps_url(origin, stops)
-                st.link_button("🌐 Abrir Rota no Google Maps", gmaps_url, use_container_width=True)
-
                 # WhatsApp Share
-                wa_text = format_whatsapp_list(stops)
-                st.link_button("💬 Compartilhar via WhatsApp", f"https://wa.me/?text={wa_text}", use_container_width=True)
+                wa_text = format_whatsapp_list(stops, round_trip=is_round_trip)
+                st.link_button("💬 Compartilhar Lista via WhatsApp", f"https://wa.me/?text={wa_text}", use_container_width=True)
+
+            # Navegação no Google Maps (com segmentação inteligente para contornar limite de 9 waypoints)
+            st.markdown("##### 🧭 Navegação Google Maps")
+            if len(stops) <= 9:
+                gmaps_url = build_gmaps_url(origin, stops)
+                st.link_button("🌐 Abrir Rota Completa no Google Maps", gmaps_url, use_container_width=True)
+            else:
+                segmented_links = build_segmented_gmaps_urls(origin, stops)
+                st.caption(f"A rota possui {len(stops)} paradas. O Google Maps web suporta até 9 paradas por vez. Use os trechos abaixo:")
+                seg_cols = st.columns(min(len(segmented_links), 3))
+                for s_idx, (btn_label, seg_url) in enumerate(segmented_links):
+                    with seg_cols[s_idx % len(seg_cols)]:
+                        st.link_button(btn_label, seg_url, use_container_width=True)
 
             # Botões de dados brutos
             st.markdown("---")
@@ -2029,7 +2160,7 @@ else:
                     "Parada": i,
                     "Endereço Principal": s["members"][0]["address"],
                     "Volumes": len(s["members"]),
-                    "Zona": get_cargo_zone(i),
+                    "Zona": get_cargo_zone(i, total_stops=len(stops)),
                     "Lat": s["centroid"]["lat"],
                     "Lng": s["centroid"]["lng"]
                 })

@@ -16,5 +16,9 @@ app.py
 .streamlit/secrets.toml
 rotamax_autosave.json
 rotas.db
+osrm_distance_cache.json
+ai_settings.json
 assets/mascote/unnamed.jpg
 backup/main copy.py
+*.log
+ai_settings.json

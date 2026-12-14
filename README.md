@@ -1,74 +1,16 @@
-# 🚚 RotaMax — Otimizador de Rotas de Entrega
+# 🚚 RotaMax — Otimizador Inteligente de Rotas de Entrega
 
-Aplicativo Streamlit com IA (Claude) para extração automática de endereços,
-agrupamento por proximidade e otimização de rota (TSP).
+Sistema de otimização logística (*last-mile*) desenvolvido em **Python** e **Streamlit**. Combina **IA Multimodal** para leitura de etiquetas, **algoritmos de clusterização espacial** com regras de negócio, **roteirização viária real (OSRM + TSP 2-Opt)** e organização de carga **LIFO**.
 
-## ⚡ Instalação rápida
+---
 
-```bash
-# 1. Clone ou copie a pasta rotamax/
-cd rotamax
+## ✨ Principais Funcionalidades
 
-# 2. Instale dependências
-pip install -r requirements.txt
-
-# 3. Execute
-streamlit run app.py
-```
-
-## 🔑 API Key
-
-Para extração de endereços em **imagens**, você precisa de uma chave da API Anthropic:
-- Acesse: https://console.anthropic.com/
-- Cole a chave no campo "Chave API Anthropic" na barra lateral do app
-
-Para **CSV**, nenhuma chave é necessária.
-
-## 📋 Como usar
-
-### 1. Ponto de Partida (barra lateral)
-- Digite o endereço e clique **Geocodificar Endereço**, ou
-- Insira coordenadas GPS manualmente (latitude/longitude) e clique **Usar Coordenadas GPS**
-
-### 2. Upload de Endereços (aba Upload & Extração)
-- **Imagens** (JPG, PNG, GIF, WEBP): Claude AI extrai todos os endereços visíveis
-- **CSV**: detecta automaticamente a coluna de endereços
-- Clique **⚡ Extrair Endereços**
-
-### 3. Otimizar Rota (aba Rota Otimizada)
-- Ajuste o **raio de agrupamento** (padrão 100m) na barra lateral
-- Clique **🚀 Otimizar Rota**
-- O sistema irá:
-  1. Geocodificar todos os endereços via Nominatim
-  2. Agrupar pontos a ≤ 100m em uma parada única (centróide)
-  3. Ordenar as paradas com algoritmo TSP (Vizinho Mais Próximo)
-  4. Exibir mapa interativo + lista de paradas
-
-### 4. Exportar (aba Exportar)
-- **Google Maps**: link direto com waypoints
-- **CSV**: tabela com paradas e endereços
-- **JSON**: pins com coordenadas para integração
-
-## 🏗 Arquitetura
-
-```
-app.py
-├── Extração (Claude Opus via API)
-│   ├── Imagens → base64 → Claude Vision → JSON de endereços
-│   └── CSV → pandas → detecção automática de coluna
-├── Geocodificação (Nominatim – gratuito, sem API key)
-├── Agrupamento (Haversine + clustering ≤ 100m)
-├── TSP (Heurística Vizinho Mais Próximo)
-├── Mapa (Folium + streamlit-folium)
-└── Exportação (Google Maps URL, CSV, JSON)
-```
-
-## 📦 Dependências
-
-| Pacote | Uso |
-|---|---|
-| streamlit | Frontend |
-| anthropic | Extração IA de endereços em imagens |
-| folium + streamlit-folium | Mapa interativo |
-| pandas | Leitura CSV |
-| requests | Nominatim geocoding |
+* **🤖 Extração Multi-IA (Imagens & PDFs):** Suporte nativo para **Google Gemini**, **Anthropic Claude** e **Ollama (modelos locais como LLaVA)** para extrair e normalizar endereços de etiquetas, com verificação automática de rotação EXIF e contraste.
+* **📊 Importação de Romaneios (Excel & CSV):** Leitura de planilhas logísticas (padrão Shopee/e-commerce) preservando metadados como número do pedido, sequência, etiquetas de parada (`Stop`) e coordenadas GPS nativas.
+* **📍 Ponto de Partida via GPS Real:** Captura automática da geolocalização do dispositivo/navegador com geocodificação reversa, além de opção manual.
+* **🧠 Clusterização Espacial Inteligente:** Três algoritmos disponíveis (**Simples/Greedy**, **DBSCAN** e **K-Means**) combinados com regra de negócio que impede o agrupamento na mesma via quando a diferença de numeração for superior a `100`.
+* **🛣️ Roteirização Viária Real (OSRM + 2-Opt):** Ordenação das paradas baseada na malha viária real de veículos (via API OSRM) com refinamento local **2-Opt** para eliminar cruzamentos e retornos desnecessários.
+* **📦 Organização de Carga LIFO (*Last-In, First-Out*):** Distribui automaticamente os pacotes nas zonas do veículo (**Banco Carona**, **Banco Traseiro**, **Porta-malas Meio** e **Fundo**) com base na ordem inversa de entrega.
+* **🚗 Modo Condução & Correção Visual:** Trava a interface para uso em campo no celular, permite arrastar/corrigir pinos diretamente no mapa e gera links diretos para **Waze**, **Google Maps** (com segmentação automática a cada 9 paradas) e **WhatsApp**.
+* **💾 Persistência & Cache:** Armazenamento de rotas em **SQLite** (`rotas.db`), *autosave* de sessão e cache local em JSON para geocodificação e distâncias OSRM.
